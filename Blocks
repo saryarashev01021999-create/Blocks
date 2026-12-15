@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Blok Portlash</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<!-- Reklama (Adsgram): ro'yxatdan o'tgach quyidagi qatorni oching -->
+<!-- <script src="https://sad.adsgram.ai/js/sad.min.js"></script> -->
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#1b1f3b;font-family:system-ui,-apple-system,sans-serif;color:#fff;touch-action:none;-webkit-user-select:none;user-select:none}
+  canvas{display:block;width:100%;height:100%;touch-action:none}
+  #ui{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;background:rgba(15,18,45,.9);padding:24px;box-sizing:border-box}
+  #ui.show{display:flex}
+  h1{font-size:34px;margin:0 0 8px}
+  p{margin:6px 0;opacity:.85;font-size:17px}
+  .big{font-size:60px;font-weight:800;margin:10px 0;color:#ffd54a}
+  button{margin-top:16px;padding:14px 38px;font-size:20px;font-weight:700;border:0;border-radius:14px;background:#ffd54a;color:#222;cursor:pointer}
+  button.sec{background:#3a3f6b;color:#fff;font-size:16px;padding:10px 24px;margin-top:10px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui"></div>
+
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+if (tg){ try{ tg.ready(); tg.expand(); tg.setHeaderColor('#1b1f3b'); tg.setBackgroundColor('#1b1f3b'); }catch(e){}
+         try{ tg.disableVerticalSwipes(); }catch(e){} }
+const haptic = t=>{ try{ tg.HapticFeedback.impactOccurred(t||'light'); }catch(e){} };
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const ui = document.getElementById('ui');
+const N = 8;
+const COLORS = ['#ff6b6b','#ffa94d','#ffd43b','#69db7c','#4dabf7','#9775fa','#f783ac'];
+
+let W,H,dpr,cell,bx,by,trayY;
+function layout(){
+  dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W*dpr; cv.height = H*dpr; ctx.setTransform(dpr,0,0,dpr,0,0);
+  cell = Math.max(20, Math.min((W-24)/N, (H-130)/11.6));
+  bx = (W - N*cell)/2;
+  by = Math.max(84, (H - (N*cell + cell*3.9))/2 + 40);
+  trayY = by + N*cell + cell*0.55;
+}
+window.addEventListener('resize', layout); layout();
+
+// ----- Shapes -----
+const BASE = [
+  ['#'],['##'],['###'],['####'],['#####'],
+  ['##','##'],['###','###','###'],['###','###'],
+  ['##','#.'],['###','#..','#..'],['###','.#.'],['.##','##.'],['##.','.##'],
+  ['#.','#.','##'],['.#','.#','##']
+];
+function rot(m){ const h=m.length,w=m[0].length,o=[]; for(let c=0;c<w;c++){ let s=''; for(let r=h-1;r>=0;r--) s+=m[r][c]; o.push(s);} return o; }
+const SHAPES = []; const seen = new Set();
+BASE.forEach(b=>{ let m=b; for(let k=0;k<4;k++){ const key=m.join('/'); if(!seen.has(key)){ seen.add(key); SHAPES.push(m);} m=rot(m);} });
+function toShape(m){ const cells=[]; m.forEach((row,r)=>{ for(let c=0;c<row.length;c++) if(row[c]==='#') cells.push([r,c]); }); return {cells,h:m.length,w:m[0].length}; }
+const SHAPE_OBJ = SHAPES.map(toShape);
+
+// ----- State -----
+let grid, pieces, score, best=0, combo, over, drag=null, fx=[], floats=[], gamesPlayed=0, shakeT=0;
+try { best = parseInt(localStorage.getItem('bestBlocks')||'0',10) || 0; } catch(e){}
+
+function fits(s,gr,gc){
+  for(const [r,c] of s.cells){ const R=gr+r,C=gc+c; if(R<0||R>=N||C<0||C>=N||grid[R][C]!==-1) return false; }
+  return true;
+}
+function canPlaceAnywhere(s){ for(let r=0;r<N;r++) for(let c=0;c<N;c++) if(fits(s,r,c)) return true; return false; }
+function newSet(){
+  let set;
+  for(let tries=0;tries<30;tries++){
+    set = [0,1,2].map(()=>({shape:SHAPE_OBJ[Math.floor(Math.random()*SHAPE_OBJ.length)], color:Math.floor(Math.random()*COLORS.length)}));
+    if(set.some(p=>canPlaceAnywhere(p.shape))) break;
+  }
+  pieces = set;
+}
+function newGame(){
+  grid = Array.from({length:N},()=>Array(N).fill(-1));
+  score = 0; combo = 0; over = false; drag = null; fx = []; floats = [];
+  ui.classList.remove('show');
+  newSet();
+}
+
+// ----- Rules -----
+function linesIfPlaced(s,gr,gc){
+  const tmp = grid.map(r=>r.slice());
+  s.cells.forEach(([r,c])=> tmp[gr+r][gc+c] = 99);
+  const rows=[],cols=[];
+  for(let i=0;i<N;i++){ if(tmp[i].every(v=>v!==-1)) rows.push(i); if(tmp.every(r=>r[i]!==-1)) cols.push(i); }
+  return {rows,cols};
+}
+function place(i,gr,gc){
+  const p = pieces[i], s = p.shape;
+  const {rows,cols} = linesIfPlaced(s,gr,gc);
+  s.cells.forEach(([r,c])=> grid[gr+r][gc+c] = p.color);
+  const kill = new Set();
+  rows.forEach(r=>{ for(let c=0;c<N;c++) kill.add(r*N+c); });
+  cols.forEach(c=>{ for(let r=0;r<N;r++) kill.add(r*N+c); });
+  kill.forEach(k=>{ const r=Math.floor(k/N), c=k%N; fx.push({r,c,color:grid[r][c],t:0}); grid[r][c] = -1; });
+  const lines = rows.length + cols.length;
+  let gained = s.cells.length;
+  if (lines>0){ combo++; gained += 10*lines*lines + 5*combo*lines; haptic('medium'); shakeT = 0.18; }
+  else { combo = 0; haptic('light'); }
+  score += gained;
+  if (score > best){ best = score; try{localStorage.setItem('bestBlocks', best);}catch(e){} }
+  const cx = bx + (gc + s.w/2)*cell, cy = by + (gr + s.h/2)*cell;
+  floats.push({x:cx,y:cy,t:0,txt:'+'+gained,col:'#fff'});
+  if (lines>1 || combo>1) floats.push({x:W/2,y:by+N*cell/2,t:0,txt:(lines>1?lines+' qator! ':'')+(combo>1?'Kombo x'+combo:''),col:'#ffd54a',big:true});
+  pieces[i] = null;
+  if (pieces.every(p=>!p)) newSet();
+  if (!pieces.some(p=>p && canPlaceAnywhere(p.shape))) gameOver();
+}
+
+function gameOver(){
+  over = true; gamesPlayed++; haptic('heavy');
+  const isBest = score>0 && score>=best;
+  setTimeout(()=>{
+    ui.innerHTML = '<h1>O\'yin tugadi</h1><div class="big">'+score+'</div><p>'+(isBest?'Yangi rekord!':'Rekord: '+best)+'</p>'+
+      '<button id="again">Qayta o\'ynash</button><button class="sec" id="share">Do\'stlarga yuborish</button>';
+    ui.classList.add('show');
+    document.getElementById('again').onclick = ()=> maybeAd(newGame);
+    document.getElementById('share').onclick = share;
+  }, 600);
+}
+function share(){
+  const text = 'Blok Portlash o\'yinida ' + score + ' ball oldim! Mendan o\'zib keta olasanmi?';
+  const BOT_LINK = 'https://t.me/Tangaovi_uz_bot/blocks';
+  const url = 'https://t.me/share/url?url=' + encodeURIComponent(BOT_LINK) + '&text=' + encodeURIComponent(text);
+  if (tg && tg.openTelegramLink) tg.openTelegramLink(url); else window.open(url,'_blank');
+}
+// Reklama: Adsgram'dan blockId olgach shu yerga yozing (masalan "int-12345")
+const ADSGRAM_BLOCK_ID = null;
+function maybeAd(next){
+  if (ADSGRAM_BLOCK_ID && window.Adsgram && gamesPlayed % 3 === 0){
+    try { window.Adsgram.init({ blockId: ADSGRAM_BLOCK_ID }).show().then(next).catch(next); return; } catch(e){}
+  }
+  next();
+}
+
+// ----- Input -----
+function slotMetrics(){ const trayW = N*cell, slotW = trayW/3; return {trayW, slotW}; }
+function slotAt(x,y){
+  if (y < trayY - cell*0.6 || y > trayY + cell*4.2) return -1;
+  const {slotW} = slotMetrics();
+  let i = Math.floor((x - bx)/slotW); i = Math.max(0, Math.min(2, i));
+  return i;
+}
+function dragTarget(){
+  const s = pieces[drag.i].shape;
+  const left = drag.x - s.w*cell/2, top = drag.y - s.h*cell/2 - cell*2.4;
+  return {left, top, gc: Math.round((left-bx)/cell), gr: Math.round((top-by)/cell)};
+}
+function pos(e){ const r = cv.getBoundingClientRect(); return {x:e.clientX-r.left, y:e.clientY-r.top}; }
+cv.addEventListener('pointerdown', e=>{
+  e.preventDefault(); if (over) return;
+  const p = pos(e), i = slotAt(p.x,p.y);
+  if (i>=0 && pieces[i]){ drag = {i,x:p.x,y:p.y}; try{ cv.setPointerCapture(e.pointerId); }catch(_){ } haptic('light'); }
+});
+cv.addEventListener('pointermove', e=>{ if (!drag) return; e.preventDefault(); const p=pos(e); drag.x=p.x; drag.y=p.y; });
+function endDrag(e){
+  if (!drag) return;
+  const t = dragTarget(), s = pieces[drag.i].shape;
+  if (fits(s,t.gr,t.gc)) place(drag.i,t.gr,t.gc);
+  drag = null;
+}
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', ()=>{ drag=null; });
+document.addEventListener('touchmove', e=>e.preventDefault(), {passive:false});
+
+// ----- Drawing -----
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function drawCell(x,y,s,color,alpha){
+  ctx.globalAlpha = alpha===undefined?1:alpha;
+  const g = s*0.06, r = s*0.16;
+  ctx.fillStyle = color; rr(x+g,y+g,s-2*g,s-2*g,r); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.28)'; rr(x+g*2,y+g*2,s-4*g,(s-4*g)*0.42,r); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,.18)'; rr(x+g*2,y+s*0.66,s-4*g,s*0.26,r); ctx.fill();
+  ctx.globalAlpha = 1;
+}
+function drawPiece(p,left,top,size,alpha){
+  p.shape.cells.forEach(([r,c])=> drawCell(left+c*size, top+r*size, size, COLORS[p.color], alpha));
+}
+function draw(dt){
+  ctx.save();
+  const g = ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#1b1f3b'); g.addColorStop(1,'#35306b');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  if (shakeT>0) ctx.translate((Math.random()-.5)*6,(Math.random()-.5)*6);
+
+  // header
+  ctx.textBaseline='alphabetic'; ctx.textAlign='left';
+  ctx.fillStyle='rgba(255,255,255,.65)'; ctx.font='bold 13px system-ui'; ctx.fillText('BALL', bx, 40);
+  ctx.fillStyle='#fff'; ctx.font='bold 38px system-ui'; ctx.fillText(score, bx, 74);
+  ctx.textAlign='right'; ctx.fillStyle='rgba(255,255,255,.65)'; ctx.font='bold 13px system-ui'; ctx.fillText('REKORD', bx+N*cell, 40);
+  ctx.fillStyle='#ffd54a'; ctx.font='bold 26px system-ui'; ctx.fillText(best, bx+N*cell, 70);
+
+  // board
+  ctx.fillStyle='#2a2f5c'; rr(bx-6,by-6,N*cell+12,N*cell+12,14); ctx.fill();
+  for(let r=0;r<N;r++) for(let c=0;c<N;c++){
+    ctx.fillStyle = ((r>>1)+(c>>1))%2 ? '#363c75' : '#30366b';
+    rr(bx+c*cell+1,by+r*cell+1,cell-2,cell-2,cell*0.14); ctx.fill();
+    if (grid[r][c]!==-1) drawCell(bx+c*cell,by+r*cell,cell,COLORS[grid[r][c]]);
+  }
+
+  // ghost preview
+  if (drag){
+    const t = dragTarget(), p = pieces[drag.i];
+    if (fits(p.shape,t.gr,t.gc)){
+      const {rows,cols} = linesIfPlaced(p.shape,t.gr,t.gc);
+      ctx.fillStyle='rgba(255,255,255,.22)';
+      rows.forEach(r=>{ for(let c=0;c<N;c++){ rr(bx+c*cell+1,by+r*cell+1,cell-2,cell-2,cell*0.14); ctx.fill(); } });
+      cols.forEach(c=>{ for(let r=0;r<N;r++){ rr(bx+c*cell+1,by+r*cell+1,cell-2,cell-2,cell*0.14); ctx.fill(); } });
+      drawPiece(p, bx+t.gc*cell, by+t.gr*cell, cell, 0.5);
+    }
+  }
+
+  // clear effects
+  for(const f of fx){
+    f.t += dt; const k = Math.min(1,f.t/0.35);
+    const s = cell*(1+k*0.5), x = bx+f.c*cell+cell/2-s/2, y = by+f.r*cell+cell/2-s/2;
+    drawCell(x,y,s,COLORS[f.color],1-k);
+  }
+  fx = fx.filter(f=>f.t<0.35);
+
+  // tray
+  const {slotW} = slotMetrics();
+  for(let i=0;i<3;i++){
+    const p = pieces[i]; if (!p || (drag && drag.i===i)) continue;
+    const ts = Math.min(slotW/5.4, cell*0.66);
+    const left = bx + i*slotW + (slotW - p.shape.w*ts)/2;
+    const top = trayY + (cell*3.3 - p.shape.h*ts)/2;
+    drawPiece(p,left,top,ts,1);
+  }
+  // dragged piece
+  if (drag){ const t = dragTarget(); drawPiece(pieces[drag.i], t.left, t.top, cell, 0.95); }
+
+  // floating texts
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  for(const f of floats){
+    f.t += dt; const k = f.t/(f.big?1.1:0.8);
+    ctx.globalAlpha = Math.max(0,1-k);
+    ctx.font = (f.big?'bold 30px':'bold 22px')+' system-ui';
+    ctx.fillStyle = f.col; ctx.strokeStyle='rgba(0,0,0,.4)'; ctx.lineWidth=4;
+    const y = f.y - k*(f.big?50:60); ctx.strokeText(f.txt,f.x,y); ctx.fillText(f.txt,f.x,y);
+    ctx.globalAlpha = 1;
+  }
+  floats = floats.filter(f=>f.t < (f.big?1.1:0.8));
+  ctx.restore();
+}
+
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05,(now-last)/1000); last = now;
+  shakeT = Math.max(0,shakeT-dt);
+  draw(dt);
+  requestAnimationFrame(loop);
+}
+newGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
